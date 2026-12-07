@@ -11,12 +11,6 @@ import time
 import asyncio
 import re
 import sys
-import imaplib
-import email
-from email.header import decode_header
-from email.utils import parsedate_to_datetime
-from decimal import Decimal, ROUND_HALF_UP
-from types import SimpleNamespace
 import platform
 from datetime import datetime, timedelta
 from flask import Flask
@@ -167,7 +161,6 @@ broadcast_messages_col = db["broadcast_messages"]
 mega_plans_col = db["mega_plans"]
 mega_subs_col = db["mega_subs"]
 mega_purchases_col = db["mega_purchases"]
-payment_amount_reservations_col = db["payment_amount_reservations"]
 
 # Flask app for keep-alive
 app_flask = Flask(__name__)
@@ -252,189 +245,6 @@ def new_order_id():
     return "order" + secrets.token_hex(7)
 
 
-async def gmail_uid_snapshot():
-    """Return the newest Gmail INBOX UID so older notifications are ignored."""
-    address = os.getenv("GMAIL_EMAIL")
-    password = os.getenv("GMAIL_APP_PASSWORD")
-    if not address or not password:
-        raise RuntimeError("GMAIL_EMAIL or GMAIL_APP_PASSWORD is missing")
-
-    def _read():
-        mailbox = imaplib.IMAP4_SSL("imap.gmail.com", 993)
-        try:
-            mailbox.login(address, password)
-            mailbox.select("INBOX")
-            status, data = mailbox.uid("search", None, "ALL")
-            if status != "OK":
-                raise RuntimeError("Could not read Gmail inbox")
-            values = data[0].split() if data and data[0] else []
-            return int(values[-1]) if values else 0
-        finally:
-            try:
-                mailbox.logout()
-            except Exception:
-                pass
-    return await asyncio.to_thread(_read)
-
-
-async def allocate_payment_amount(base_price):
-    """Reserve a unique .01-.99 amount increment for one hour."""
-    base = Decimal(str(base_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    now = datetime.utcnow()
-    async with PAYMENT_AMOUNT_LOCK:
-        for _ in range(99):
-            paise = secrets.randbelow(99) + 1
-            amount = (base + (Decimal(paise) / Decimal(100))).quantize(Decimal("0.01"))
-            amount_text = f"{amount:.2f}"
-            active = await payment_amount_reservations_col.find_one({
-                "amount_text": amount_text, "expires_at": {"$gt": now}
-            })
-            if active:
-                continue
-            reservation_id = new_order_id()
-            try:
-                await payment_amount_reservations_col.insert_one({
-                    "reservation_id": reservation_id,
-                    "amount_text": amount_text,
-                    "expires_at": now + timedelta(hours=1),
-                    "created_at": now,
-                })
-                return float(amount), amount_text, reservation_id
-            except Exception:
-                continue
-    raise RuntimeError("Could not reserve a unique payment amount")
-
-
-PAYMENT_AMOUNT_LOCK = asyncio.Lock()
-
-
-def _decode_mime_text(value):
-    if not value:
-        return ""
-    pieces = []
-    for part, encoding in decode_header(value):
-        if isinstance(part, bytes):
-            pieces.append(part.decode(encoding or "utf-8", errors="replace"))
-        else:
-            pieces.append(part)
-    return "".join(pieces)
-
-
-def _email_body(message):
-    chunks = []
-    parts = message.walk() if message.is_multipart() else [message]
-    for part in parts:
-        if part.get_content_maintype() == "multipart":
-            continue
-        if part.get_content_type() not in ("text/plain", "text/html"):
-            continue
-        payload = part.get_payload(decode=True)
-        if payload is None:
-            continue
-        charset = part.get_content_charset() or "utf-8"
-        chunks.append(payload.decode(charset, errors="replace"))
-    return "\n".join(chunks)
-
-
-def _latest_famapp_email_after_uid_sync(min_uid):
-    address = os.getenv("GMAIL_EMAIL")
-    password = os.getenv("GMAIL_APP_PASSWORD")
-    if not address or not password:
-        raise RuntimeError("GMAIL_EMAIL or GMAIL_APP_PASSWORD is missing")
-    mailbox = imaplib.IMAP4_SSL("imap.gmail.com", 993)
-    try:
-        mailbox.login(address, password)
-        mailbox.select("INBOX")
-        status, data = mailbox.uid("search", None, f"UID {int(min_uid) + 1}:*")
-        if status != "OK" or not data or not data[0]:
-            return None
-        uids = data[0].split()
-        # Newest message first. Only exact FamApp sender is trusted.
-        for uid in reversed(uids):
-            status, fetched = mailbox.uid("fetch", uid, "(RFC822)")
-            if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
-                continue
-            msg = email.message_from_bytes(fetched[0][1])
-            sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
-            if sender != "no-reply@famapp.in":
-                continue
-            body = _email_body(msg)
-            # FamApp emails use a rupee amount in the successful-received section.
-            match = re.search(r"(?:You have successfully received|successfully received)[\s\S]{0,180}?₹\s*([0-9,]+(?:\.[0-9]{1,2})?)", body, re.I)
-            if not match:
-                match = re.search(r"₹\s*([0-9,]+(?:\.[0-9]{1,2})?)", body)
-            if not match:
-                return {"amount_text": None, "uid": int(uid), "parse_error": True}
-            amount = Decimal(match.group(1).replace(",", "")).quantize(Decimal("0.01"))
-            return {"amount_text": f"{amount:.2f}", "uid": int(uid), "parse_error": False}
-        return None
-    finally:
-        try:
-            mailbox.logout()
-        except Exception:
-            pass
-
-
-async def check_famapp_payment(order_doc, is_mega, context):
-    """Check only new FamApp messages for up to 60 seconds; no match leaves Pending."""
-    baseline = int(order_doc.get("gmail_uid_baseline", 0))
-    expected = str(order_doc.get("amount_text", ""))
-    for attempt in range(12):
-        try:
-            found = await asyncio.to_thread(_latest_famapp_email_after_uid_sync, baseline)
-        except Exception:
-            logger.exception("FamApp Gmail check failed")
-            return "pending"
-        if found:
-            if found.get("parse_error") or not found.get("amount_text"):
-                return "pending"
-            if found["amount_text"] == expected:
-                # Route through the existing approval business logic, preserving delivery.
-                fake_query = SimpleNamespace(
-                    answer=lambda *a, **k: asyncio.sleep(0),
-                    from_user=SimpleNamespace(id=INITIAL_ADMIN_IDS[0], first_name="FamApp Auto Verify"),
-                    data=("megaapprove_" if is_mega else "approve_") + str(order_doc["user_id"]),
-                    message=SimpleNamespace(
-                        caption="FamApp payment auto-verified",
-                        edit_caption=lambda **k: asyncio.sleep(0),
-                        edit_reply_markup=lambda **k: asyncio.sleep(0),
-                    ),
-                )
-                await admin_action(SimpleNamespace(callback_query=fake_query), context)
-                return "approved"
-            return "rejected"
-        if attempt < 11:
-            await asyncio.sleep(5)
-    return "pending"
-
-
-async def expire_payment_qrs(context: ContextTypes.DEFAULT_TYPE):
-    """Expire unsent QR orders after one hour; their amount reservation then becomes reusable."""
-    now = datetime.utcnow()
-    for collection in (purchases_col, mega_purchases_col):
-        cursor = collection.find({"expires_at": {"$lte": now}, "qr_message_expired": {"$ne": True}})
-        async for order in cursor:
-            await collection.update_one(
-                {"_id": order["_id"], "qr_message_expired": {"$ne": True}},
-                {"$set": {"qr_message_expired": True}}
-            )
-            if order.get("status") == "qr_sent":
-                await collection.update_one({"_id": order["_id"], "status": "qr_sent"}, {"$set": {"status": "expired"}})
-            try:
-                await context.bot.delete_message(chat_id=order["user_id"], message_id=order["qr_message_id"])
-            except Exception:
-                pass
-            if order.get("status") == "qr_sent":
-                support = await get_setting("support_username")
-                try:
-                    await context.bot.send_message(
-                        chat_id=order["user_id"],
-                        text=f"⌛ Your payment QR has expired. Please contact {support} if you have already paid."
-                    )
-                except Exception:
-                    pass
-
-
 def generate_upi_qr(upi_id: str, amount: int, name: str = "Desi Group", order_id: str = ""):
     params = {"pa": upi_id, "pn": name, "am": str(amount), "cu": "INR"}
     if order_id:
@@ -494,29 +304,14 @@ async def send_direct_payment(update, context, kind, item_id):
         heading = "PREMIUM PAYMENT"
         detail = f"📦 Product: {html.escape(str(name))}\n🔹 Validity: Lifetime"
     upi = await get_setting("upi_id")
-    amount, amount_text, reservation_id = await allocate_payment_amount(price)
-    gmail_baseline = await gmail_uid_snapshot()
-    qr = generate_upi_qr(upi, amount, name=str(name), order_id=order_id)
+    qr = generate_upi_qr(upi, price, name=str(name), order_id=order_id)
     caption = (f"✦ <b>{heading}</b>\n\n{detail}\n"
-               f"💰 Amount: ₹{amount_text}\n🆔 Order ID: <code>{order_id}</code>\n\n"
+               f"💰 Amount: ₹{price}\n🆔 Order ID: <code>{order_id}</code>\n\n"
                "Paytm • GPay • PhonePe • UPI\n\n"
                f"UPI ID: <b>{html.escape(str(upi))}</b>\n\n"
                "<b>AFTER PAYMENT:</b> Send payment screenshot in this chat.")
-    qr_message = await update.message.reply_photo(photo=InputFile(qr, filename="qr.png"),
+    await update.message.reply_photo(photo=InputFile(qr, filename="qr.png"),
                                      caption=caption, parse_mode=ParseMode.HTML)
-    order_doc = {
-        "user_id": user.id, "username": user.username or "", "order_id": order_id,
-        "amount": amount, "amount_text": amount_text, "reservation_id": reservation_id,
-        "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
-        "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
-        "qr_message_id": qr_message.message_id,
-    }
-    if kind == "mega":
-        order_doc.update({"plan_id": item_id, "plan_name": name})
-        await mega_purchases_col.insert_one(order_doc)
-    else:
-        order_doc.update({"product_id": item_id, "product_name": name})
-        await purchases_col.insert_one(order_doc)
     return WAITING_FOR_SCREENSHOT
 
 
@@ -847,16 +642,12 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             return ConversationHandler.END
 
         order_id = new_order_id()
-        amount, amount_text, reservation_id = await allocate_payment_amount(p_price)
-        gmail_baseline = await gmail_uid_snapshot()
         context.user_data["mega_order_id"] = order_id
-        context.user_data["mega_amount"] = amount
-        context.user_data["mega_amount_text"] = amount_text
-        qr_bio = generate_upi_qr(current_upi, amount, name=f"Mega {p_name}", order_id=order_id)
+        qr_bio = generate_upi_qr(current_upi, p_price, name=f"Mega {p_name}", order_id=order_id)
         payment_text = (
             "✦ <b>MEGA PAYMENT</b>\n\n"
             f"📦 Plan: {p_name}\n"
-            f"🔹 Amount: ₹{amount_text}\n"
+            f"🔹 Amount: ₹{p_price}\n"
             f"🆔 Order ID: <code>{order_id}</code>\n"
             f"🔹 Validity: {p_name}\n\n"
             "───────────────────\n\n"
@@ -875,20 +666,12 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         keyboard = [[InlineKeyboardButton("🔙 Back", callback_data="mega_access_menu")]]
 
         await query.message.delete()
-        qr_message = await query.message.reply_photo(
+        await query.message.reply_photo(
             photo=InputFile(qr_bio, filename="qr.png"),
             caption=payment_text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode=ParseMode.HTML,
         )
-        await mega_purchases_col.insert_one({
-            "user_id": user.id, "username": user.username or "", "plan_id": plan_id,
-            "order_id": order_id, "plan_name": p_name, "amount": amount,
-            "amount_text": amount_text, "reservation_id": reservation_id,
-            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
-            "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
-            "qr_message_id": qr_message.message_id,
-        })
         return WAITING_FOR_SCREENSHOT
 
     elif query.data == "mega_admin_menu":
@@ -1074,20 +857,13 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             return ConversationHandler.END
 
         order_id = new_order_id()
-        amount, amount_text, reservation_id = await allocate_payment_amount(current_price)
-        gmail_baseline = await gmail_uid_snapshot()
         context.user_data["order_id"] = order_id
-        context.user_data["selected_product_id"] = prod_id
-        context.user_data["selected_product_name"] = prod_name
-        context.user_data["selected_product_price"] = current_price
-        context.user_data["payment_amount"] = amount
-        context.user_data["payment_amount_text"] = amount_text
         context.user_data.pop("mega_selected_plan_id", None)
-        qr_bio = generate_upi_qr(current_upi, amount, name=prod_name, order_id=order_id)
+        qr_bio = generate_upi_qr(current_upi, current_price, name=prod_name, order_id=order_id)
         payment_text = (
             "✦ <b>PREMIUM PAYMENT</b>\n\n"
             f"📦 Product: {prod_name}\n"
-            f"🔹 Amount: ₹{amount_text}\n"
+            f"🔹 Amount: ₹{current_price}\n"
             f"🆔 Order ID: <code>{order_id}</code>\n"
             "🔹 Validity: Lifetime\n\n"
             "───────────────────\n\n"
@@ -1106,20 +882,12 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         keyboard = [[InlineKeyboardButton("🔙 Back", callback_data="main_menu")]]
 
         await query.message.delete()
-        qr_message = await query.message.reply_photo(
+        await query.message.reply_photo(
             photo=InputFile(qr_bio, filename="qr.png"),
             caption=payment_text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode=ParseMode.HTML,
         )
-        await purchases_col.insert_one({
-            "user_id": user.id, "username": user.username or "", "product_id": prod_id,
-            "order_id": order_id, "product_name": prod_name, "amount": amount,
-            "amount_text": amount_text, "reservation_id": reservation_id,
-            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
-            "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
-            "qr_message_id": qr_message.message_id,
-        })
         return WAITING_FOR_SCREENSHOT
 
     elif query.data == "how":
@@ -1622,15 +1390,17 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         p_name = plan.get("name", "Mega Plan")
         p_price = plan.get("price", 100)
 
-        order_id = context.user_data.get("mega_order_id") or new_order_id()
-        purchase_doc = await mega_purchases_col.find_one_and_update(
-            {"order_id": order_id, "user_id": user.id, "status": "qr_sent", "expires_at": {"$gt": datetime.utcnow()}},
-            {"$set": {"status": "pending", "date": update.message.date, "screenshot_file_id": photo_id}},
-            return_document=True,
-        )
-        if not purchase_doc:
-            await update.message.reply_text("⌛ This QR order is expired or unavailable. Please generate a new QR.")
-            return ConversationHandler.END
+        purchase_doc = {
+            "user_id": user.id,
+            "username": user.username or "",
+            "plan_id": mega_plan_id,
+            "order_id": context.user_data.get("mega_order_id") or new_order_id(),
+            "plan_name": p_name,
+            "amount": p_price,
+            "status": "pending",
+            "date": update.message.date,
+        }
+        await mega_purchases_col.insert_one(purchase_doc)
 
         pending_msg = (
             "✅ Payment Verification Under Review\n\n"
@@ -1657,7 +1427,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"🔗 Username : {customer_mention}\n"
             f"🆔 Order ID: <code>{purchase_doc['order_id']}</code>\n"
             f"📦 Plan: {p_name}\n"
-            f"💰 Amount: ₹{purchase_doc.get('amount_text', p_price)}\n\n"
+            f"💰 Amount: ₹{p_price}\n\n"
             f"Please check the screenshot below:"
         )
 
@@ -1680,19 +1450,6 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception as e:
                 logger.error(f"Failed to forward mega screenshot to admin {admin_id}: {e}")
 
-        verify_result = await check_famapp_payment(purchase_doc, True, context)
-        if verify_result == "rejected":
-            await mega_purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
-            try:
-                await context.bot.send_message(
-                    chat_id=user.id,
-                    text=f"⚠️ Payment amount did not match the QR amount ₹{purchase_doc.get('amount_text')}. Please contact {support_username}.",
-                )
-            except Exception:
-                pass
-        elif verify_result == "pending":
-            await context.bot.send_message(chat_id=user.id, text="⏳ FamApp email abhi nahi mila. Aapka order Pending hai; admin manually verify kar sakta hai.")
-        context.user_data.pop("mega_selected_plan_id", None)
         return ConversationHandler.END
 
     existing_pending = await purchases_col.find_one({"user_id": user.id, "status": "pending"})
@@ -1708,15 +1465,17 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     prod_name = product.get("name", "PREMIUM ACCESS") if product else "PREMIUM ACCESS"
     current_price = product.get("price", await get_setting("price")) if product else await get_setting("price")
 
-    order_id = context.user_data.get("order_id") or new_order_id()
-    purchase_doc = await purchases_col.find_one_and_update(
-        {"order_id": order_id, "user_id": user.id, "status": "qr_sent"},
-        {"$set": {"status": "pending", "date": update.message.date, "screenshot_file_id": photo_id}},
-        return_document=True,
-    )
-    if not purchase_doc:
-        await update.message.reply_text("⌛ This QR order is expired or unavailable. Please generate a new QR.")
-        return ConversationHandler.END
+    purchase_doc = {
+        "user_id": user.id,
+        "username": user.username or "",
+        "product_id": prod_id,
+        "order_id": context.user_data.get("order_id") or new_order_id(),
+        "product_name": prod_name,
+        "amount": current_price,
+        "status": "pending",
+        "date": update.message.date,
+    }
+    await purchases_col.insert_one(purchase_doc)
 
     pending_msg = (
         "✅ Payment Verification Under Review\n\n"
@@ -1743,7 +1502,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"🔗 Username : {customer_mention}\n"
         f"🆔 Order ID: <code>{purchase_doc['order_id']}</code>\n"
         f"📦 Product: {prod_name}\n"
-        f"💰 Amount: ₹{purchase_doc.get('amount_text', current_price)}\n\n"
+        f"💰 Amount: ₹{current_price}\n\n"
         f"Please check the screenshot below:"
     )
 
@@ -1764,19 +1523,6 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except Exception as e:
             logger.error(f"Failed to forward screenshot to admin {admin_id}: {e}")
 
-    verify_result = await check_famapp_payment(purchase_doc, False, context)
-    if verify_result == "rejected":
-        await purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
-        try:
-            await context.bot.send_message(
-                chat_id=user.id,
-                text=f"⚠️ Payment amount did not match the QR amount ₹{purchase_doc.get('amount_text')}. Please contact {support_username}.",
-            )
-        except Exception:
-            pass
-    elif verify_result == "pending":
-        await context.bot.send_message(chat_id=user.id, text="⏳ FamApp email abhi nahi mila. Aapka order Pending hai; admin manually verify kar sakta hai.")
-    context.user_data.pop("selected_product_id", None)
     return ConversationHandler.END
 
 
@@ -2537,7 +2283,6 @@ def main():
         if application.job_queue:
             application.job_queue.run_repeating(check_expiring_subscriptions, interval=60, first=10)
             application.job_queue.run_repeating(check_invite_link_validity, interval=300, first=30)
-            application.job_queue.run_repeating(expire_payment_qrs, interval=60, first=15)
             await restore_pending_broadcast_deletions(application)
         logger.info("Bot is up and running...")
 
