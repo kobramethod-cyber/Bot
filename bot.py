@@ -1668,19 +1668,31 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if adm["user_id"] not in all_admins:
                 all_admins.append(adm["user_id"])
 
+        admin_screenshot_messages = []
         for admin_id in all_admins:
             try:
-                await context.bot.send_photo(
+                sent_message = await context.bot.send_photo(
                     chat_id=admin_id,
                     photo=photo_id,
                     caption=forward_caption,
                     reply_markup=InlineKeyboardMarkup(admin_keyboard),
                     parse_mode=ParseMode.HTML,
                 )
+                admin_screenshot_messages.append(sent_message)
             except Exception as e:
                 logger.error(f"Failed to forward mega screenshot to admin {admin_id}: {e}")
 
         verify_result = await check_famapp_payment(purchase_doc, True, context)
+        if verify_result == "approved":
+            for sent_message in admin_screenshot_messages:
+                try:
+                    await sent_message.edit_caption(
+                        caption=forward_caption + "\n\n🟢 <b>APPROVED BY BOT</b>",
+                        reply_markup=None,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not update auto-approved mega screenshot: {e}")
         if verify_result == "rejected":
             await mega_purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
             try:
@@ -1752,19 +1764,31 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if adm["user_id"] not in all_admins:
             all_admins.append(adm["user_id"])
 
+    admin_screenshot_messages = []
     for admin_id in all_admins:
         try:
-            await context.bot.send_photo(
+            sent_message = await context.bot.send_photo(
                 chat_id=admin_id,
                 photo=photo_id,
                 caption=forward_caption,
                 reply_markup=InlineKeyboardMarkup(admin_keyboard),
                 parse_mode=ParseMode.HTML,
             )
+            admin_screenshot_messages.append(sent_message)
         except Exception as e:
             logger.error(f"Failed to forward screenshot to admin {admin_id}: {e}")
 
     verify_result = await check_famapp_payment(purchase_doc, False, context)
+    if verify_result == "approved":
+        for sent_message in admin_screenshot_messages:
+            try:
+                await sent_message.edit_caption(
+                    caption=forward_caption + "\n\n🟢 <b>APPROVED BY BOT</b>",
+                    reply_markup=None,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"Could not update auto-approved screenshot: {e}")
     if verify_result == "rejected":
         await purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
         try:
