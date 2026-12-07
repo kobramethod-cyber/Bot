@@ -1695,6 +1695,15 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     logger.warning(f"Could not update auto-approved mega screenshot: {e}")
         if verify_result == "rejected":
             await mega_purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
+            for sent_message in admin_screenshot_messages:
+                try:
+                    await sent_message.edit_caption(
+                        caption=forward_caption + "\n\n🔴 <b>REJECTED BY BOT</b>\n❌ Payment amount did not match.",
+                        reply_markup=None,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not update auto-rejected mega screenshot: {e}")
             try:
                 await context.bot.send_message(
                     chat_id=user.id,
@@ -1791,6 +1800,15 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 logger.warning(f"Could not update auto-approved screenshot: {e}")
     if verify_result == "rejected":
         await purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
+        for sent_message in admin_screenshot_messages:
+            try:
+                await sent_message.edit_caption(
+                    caption=forward_caption + "\n\n🔴 <b>REJECTED BY BOT</b>\n❌ Payment amount did not match.",
+                    reply_markup=None,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"Could not update auto-rejected screenshot: {e}")
         try:
             await context.bot.send_message(
                 chat_id=user.id,
