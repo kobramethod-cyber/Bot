@@ -1705,9 +1705,16 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 except Exception as e:
                     logger.warning(f"Could not update auto-rejected mega screenshot: {e}")
             try:
+                reject_msg = (
+                    "⚠️ PAYMENT VERIFICATION FAILED\n\n"
+                    f"Dear {customer_mention},\n\n"
+                    f"Unfortunately, your payment could not be verified. Please contact our Admin {support_username} to resolve this issue and receive further assistance.\n\n"
+                    "📌 Status: Verification Failed\n"
+                    f"👤 Contact Admin: {support_username}\n\n"
+                    "Thank you for your patience and cooperation. 🙏"
+                )
                 await context.bot.send_message(
-                    chat_id=user.id,
-                    text=f"⚠️ Payment amount did not match the QR amount ₹{purchase_doc.get('amount_text')}. Please contact {support_username}.",
+                    chat_id=user.id, text=reject_msg, parse_mode=ParseMode.HTML
                 )
             except Exception:
                 pass
@@ -1810,9 +1817,16 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception as e:
                 logger.warning(f"Could not update auto-rejected screenshot: {e}")
         try:
+            reject_msg = (
+                "⚠️ PAYMENT VERIFICATION FAILED\n\n"
+                f"Dear {customer_mention},\n\n"
+                f"Unfortunately, your payment could not be verified. Please contact our Admin {support_username} to resolve this issue and receive further assistance.\n\n"
+                "📌 Status: Verification Failed\n"
+                f"👤 Contact Admin: {support_username}\n\n"
+                "Thank you for your patience and cooperation. 🙏"
+            )
             await context.bot.send_message(
-                chat_id=user.id,
-                text=f"⚠️ Payment amount did not match the QR amount ₹{purchase_doc.get('amount_text')}. Please contact {support_username}.",
+                chat_id=user.id, text=reject_msg, parse_mode=ParseMode.HTML
             )
         except Exception:
             pass
